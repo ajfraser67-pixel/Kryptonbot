@@ -10,7 +10,7 @@ Youtube upload alerts,
 Embeds,
 /ask - ask ai chatbot. 
 
-Still early development, report bugs in the discord server and suggest new ones
+Still early development, report bugs in the discord server and suggest new ones - live status updates in discord.
 
 It is made in Python by human, with Claude fixing bugs.
 
