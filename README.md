@@ -1,2 +1,17 @@
-# Kryptonbot
-Krypton is a Discord bot with AI chat, interactive prize wheels, ticket panels, welcome banners, sticky messages, embeds, reaction roles, YouTube upload alerts, and live server stats. It also supports server-tag role syncing and anti-raid protection, with settings managed through slash commands.
+Kryptonbot is a feature-rich discord bot, with many features including:
+Server tag perks
+Spin the wheel
+Ticket system
+Welcome messages
+Anti-raid
+live stats
+Reaction roles
+Youtube upload alerts
+Embeds
+/ask - ask ai chatbot. 
+
+--⚠️STILL EARLY DEVELOPMENT, REPORT BUGS IN THE DISCORD⚠️--
+
+It is made in Python, and made by Me, with Claude fixing bugs.
+
+Web panel is upcoming.
