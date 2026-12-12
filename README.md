@@ -1,13 +1,13 @@
 Kryptonbot is a feature-rich discord bot, with many features including:
-Server tag perks
-Spin the wheel
-Ticket system
-Welcome messages
-Anti-raid
-live stats
-Reaction roles
-Youtube upload alerts
-Embeds
+Server tag perks,
+Spin the wheel,
+Ticket system,
+Welcome messages,
+Anti-raid,
+live stats,
+Reaction roles,
+Youtube upload alerts,
+Embeds,
 /ask - ask ai chatbot. 
 
 --⚠️STILL EARLY DEVELOPMENT, REPORT BUGS IN THE DISCORD⚠️--
