@@ -1,0 +1,37 @@
+{
+  "counter": 0,
+  "active_counts": {},
+  "tickets": {},
+  "panels": [
+    {
+      "panel_id": "default",
+      "guild_id": null,
+      "panel_name": "Support Tickets",
+      "transcript_channel": null,
+      "open_tickets_per_member": 1,
+      "display_mode": "Buttons",
+      "dropdown_placeholder": "Choose a ticket type",
+      "embed_color": "#D9383A",
+      "big_image": "",
+      "small_image": "",
+      "description": "Select a ticket type to contact our team.",
+      "channel_id": null,
+      "message_id": null,
+      "types": [
+        {
+          "type_id": "general",
+          "label": "General Support",
+          "emoji": "🎟️",
+          "short_description": "Get help from the team",
+          "category": null,
+          "support_roles": [],
+          "transferable_to_roles": [],
+          "welcome_message": "Thanks for opening a ticket. Our team will be with you shortly.",
+          "form_enabled": false,
+          "transcript_channel": null,
+          "ask_rating_on_close": false
+        }
+      ]
+    }
+  ]
+}
