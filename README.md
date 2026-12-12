@@ -15,3 +15,5 @@ Embeds
 It is made in Python, and made by Me, with Claude fixing bugs.
 
 Web panel is upcoming.
+
+Add the bot to your server [here](https://discord.com/oauth2/authorize?client_id=1581083655202410558&scope=bot%20applications.commands&permissions=0)
