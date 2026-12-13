@@ -44,6 +44,8 @@ STATS_FILE = BASE_DIR / "stats.json"
 TAG_ROLE_FILE = BASE_DIR / "tag_role.json"
 REACTIONS_FILE = BASE_DIR / "reactions.json"
 YOUTUBE_FILE = BASE_DIR / "youtube.json"
+APPLY_FILE = BASE_DIR / "apply.json"
+REVIEWS_FILE = BASE_DIR / "reviews.json"
 DEFAULT_PRIZES = [
     {"name": "Nothing", "weight": 75, "color": "#FF1493", "is_win": False, "no_prize": True, "reward_role_id": None},
     {"name": "WATERMARK", "weight": 25, "color": "#FF0000", "is_win": True, "no_prize": False, "reward_role_id": None},
@@ -186,10 +188,22 @@ if not REACTIONS_FILE.exists():
 youtube_data = load_json_file(YOUTUBE_FILE, {})
 if not isinstance(youtube_data, dict):
     youtube_data = {}
+apply_data = load_json_file(APPLY_FILE, {})
+if not isinstance(apply_data, dict):
+    apply_data = {}
+if not APPLY_FILE.exists():
+    save_json_file(APPLY_FILE, apply_data)
+reviews_data = load_json_file(REVIEWS_FILE, {})
+if not isinstance(reviews_data, dict):
+    reviews_data = {}
+if not REVIEWS_FILE.exists():
+    save_json_file(REVIEWS_FILE, reviews_data)
 if not YOUTUBE_FILE.exists():
     save_json_file(YOUTUBE_FILE, youtube_data)
 _YOUTUBE_POLL_SECONDS = 180
 _youtube_poll_task_started = False
+HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL", "").strip()
+_healthcheck_task_started = False
 
 
 def refresh_ticket_counts():
@@ -876,20 +890,40 @@ async def close_ticket(interaction, record):
             except (discord.Forbidden, discord.HTTPException):
                 logger.exception("Failed to upload transcript for ticket %s", channel.id)
     owner = interaction.guild.get_member(int(record["owner_id"]))
-    try:
-        if owner:
-            await channel.set_permissions(owner, view_channel=True, send_messages=False,
-                                          add_reactions=False, reason="Ticket closed")
-        await channel.edit(name="closed-ticket-{:04d}".format(record["number"]))
-        await channel.send("Ticket closed by {}.".format(interaction.user.mention))
-    except (discord.Forbidden, discord.HTTPException):
-        logger.exception("Could not lock closed ticket channel %s", channel.id)
     if owner and record.get("ask_rating_on_close"):
         try:
             await owner.send("How was your support experience?", view=TicketRatingView(channel.id))
-        except discord.Forbidden:
-            logger.info("Could not DM ticket rating request to member %s", owner.id)
-    await interaction.followup.send("Ticket closed.", ephemeral=True)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not DM ticket rating request to member %s", owner.id)
+    try:
+        await channel.send("Ticket closed by {}. Closing and deleting this ticket in 5 seconds...".format(
+            interaction.user.mention))
+    except discord.NotFound:
+        logger.info("Ticket channel %s was already deleted during close", channel.id)
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Could not post the closing notice in ticket channel %s", channel.id)
+    try:
+        await interaction.followup.send("Ticket closed. This channel will be deleted in 5 seconds.", ephemeral=True)
+    except discord.HTTPException:
+        logger.exception("Could not send close confirmation for ticket %s", channel.id)
+    await asyncio.sleep(5)
+    try:
+        await channel.delete(reason="Ticket #{:04d} closed by {}".format(record["number"], interaction.user))
+        record["channel_deleted_at"] = time.time()
+        record.pop("delete_failed", None)
+        save_json_file(TICKET_FILE, ticket_data)
+    except discord.NotFound:
+        record["channel_deleted_at"] = time.time()
+        save_json_file(TICKET_FILE, ticket_data)
+        logger.info("Ticket channel %s was already deleted", channel.id)
+    except discord.Forbidden:
+        record["delete_failed"] = True
+        save_json_file(TICKET_FILE, ticket_data)
+        logger.exception("Missing permission to delete closed ticket channel %s", channel.id)
+    except discord.HTTPException:
+        record["delete_failed"] = True
+        save_json_file(TICKET_FILE, ticket_data)
+        logger.exception("Could not delete closed ticket channel %s", channel.id)
 
 
 async def update_ticket_panel(panel):
@@ -917,6 +951,349 @@ async def post_ticket_panel(guild_id, channel_id, panel_id="default"):
     panel["message_id"] = message.id
     save_json_file(TICKET_FILE, ticket_data)
     return message.jump_url
+
+
+def get_apply_config(guild_id):
+    key = str(guild_id)
+    config = apply_data.get(key)
+    if not isinstance(config, dict):
+        config = {
+            "channel_id": None,
+            "message_id": None,
+            "submission_channel_id": None,
+            "embed_title": "Server Application",
+            "embed_description": "Click the button below to submit an application or suggestion.",
+            "embed_color": "#0066FF",
+            "button_label": "Submit",
+            "button_style": "primary",
+            "questions": ["What would you like to submit?"],
+            "applications": [],
+        }
+        apply_data[key] = config
+    config.setdefault("channel_id", None)
+    config.setdefault("message_id", None)
+    config.setdefault("submission_channel_id", None)
+    config.setdefault("embed_title", "Server Application")
+    config.setdefault("embed_description", "Click the button below to submit an application or suggestion.")
+    config.setdefault("embed_color", "#0066FF")
+    config.setdefault("button_label", "Submit")
+    config.setdefault("button_style", "primary")
+    config.setdefault("questions", ["What would you like to submit?"])
+    config.setdefault("applications", [])
+    if not isinstance(config.get("questions"), list) or not 1 <= len(config["questions"]) <= 5:
+        config["questions"] = ["What would you like to submit?"]
+    if not isinstance(config.get("applications"), list):
+        config["applications"] = []
+    return config
+
+
+def apply_embed_color(config):
+    try:
+        value = str(config.get("embed_color", "#0066FF")).strip().lstrip("#")
+        if len(value) == 6 and all(char in "0123456789abcdefABCDEF" for char in value):
+            return int(value, 16)
+    except (TypeError, ValueError):
+        pass
+    return 0x0066FF
+
+
+def apply_panel_embed(config):
+    embed = discord.Embed(
+        title=(config.get("embed_title") or "Application / Suggestion")[:256],
+        description=(config.get("embed_description") or "Click below to open the form.")[:4000],
+        color=apply_embed_color(config),
+    )
+    embed.set_footer(text="{} question(s) · Your response is sent privately".format(len(config.get("questions", []))))
+    return embed
+
+
+_APPLY_BUTTON_STYLES = {
+    "primary": discord.ButtonStyle.primary,
+    "secondary": discord.ButtonStyle.secondary,
+    "success": discord.ButtonStyle.success,
+    "danger": discord.ButtonStyle.danger,
+}
+
+
+class ApplySubmissionModal(discord.ui.Modal):
+    def __init__(self, guild_id, questions):
+        super().__init__(title="Application / Suggestion")
+        self.guild_id = int(guild_id)
+        self.questions = list(questions[:5])
+        self.answer_inputs = []
+        for index, question in enumerate(self.questions):
+            text_input = discord.ui.TextInput(
+                label=str(question)[:45],
+                style=discord.TextStyle.paragraph if len(self.questions) == 1 else discord.TextStyle.short,
+                required=True,
+                max_length=1000,
+                custom_id="apply_answer_{}".format(index),
+            )
+            self.answer_inputs.append(text_input)
+            self.add_item(text_input)
+
+    async def on_submit(self, interaction):
+        if interaction.guild is None or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This form belongs to a different server.", ephemeral=True)
+            return
+        config = get_apply_config(self.guild_id)
+        answers = [
+            {"question": question, "answer": text_input.value}
+            for question, text_input in zip(self.questions, self.answer_inputs)
+        ]
+        application = {
+            "id": str(time.time_ns()),
+            "user_id": interaction.user.id,
+            "answers": answers,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": "pending",
+        }
+        config.setdefault("applications", []).append(application)
+        save_json_file(APPLY_FILE, apply_data)
+
+        target_id = config.get("submission_channel_id")
+        channel = interaction.guild.get_channel(int(target_id)) if target_id else None
+        if channel is None and target_id:
+            try:
+                channel = await client.fetch_channel(int(target_id))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError, TypeError):
+                logger.exception("Could not fetch application submission channel %s", target_id)
+
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            application["status"] = "delivery_failed"
+            save_json_file(APPLY_FILE, apply_data)
+            await interaction.response.send_message(
+                "Your response was saved, but the server's submission channel is unavailable. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="New application / suggestion",
+            color=apply_embed_color(config),
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="{} · {}".format(interaction.user, interaction.user.id),
+                         icon_url=interaction.user.display_avatar.url)
+        for answer in answers:
+            embed.add_field(
+                name=str(answer["question"])[:256],
+                value=str(answer["answer"])[:1024] or "(empty)",
+                inline=False,
+            )
+        embed.set_footer(text="Submission ID: {} · Status: pending".format(application["id"]))
+        try:
+            posted = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            application["message_id"] = posted.id
+            save_json_file(APPLY_FILE, apply_data)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not post application %s in channel %s", application["id"], target_id)
+            application["status"] = "delivery_failed"
+            save_json_file(APPLY_FILE, apply_data)
+            await interaction.response.send_message(
+                "Your response was saved, but I couldn't deliver it to the staff channel. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message("Your response was submitted successfully. Thank you!", ephemeral=True)
+
+
+class ApplyPanelView(discord.ui.View):
+    def __init__(self, guild_id=None):
+        super().__init__(timeout=None)
+        self.guild_id = int(guild_id) if guild_id is not None else None
+        button = self.children[0]
+        config = get_apply_config(self.guild_id) if self.guild_id is not None else None
+        if config:
+            button.label = (config.get("button_label") or "Submit")[:80]
+            button.style = _APPLY_BUTTON_STYLES.get(config.get("button_style"), discord.ButtonStyle.primary)
+
+    @discord.ui.button(label="Submit", style=discord.ButtonStyle.primary, custom_id="krypton_apply_open")
+    async def open_form(self, interaction, button):
+        guild_id = interaction.guild_id
+        if guild_id is None:
+            await interaction.response.send_message("This form can only be used in a server.", ephemeral=True)
+            return
+        config = get_apply_config(guild_id)
+        questions = config.get("questions", [])
+        if not questions or len(questions) > 5:
+            await interaction.response.send_message("This form is not configured correctly. Please contact an administrator.", ephemeral=True)
+            return
+        await interaction.response.send_modal(ApplySubmissionModal(guild_id, questions))
+
+
+async def require_apply_admin(interaction):
+    if interaction.guild is None or not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("Only server administrators can configure this panel.", ephemeral=True)
+        return False
+    return True
+
+
+async def refresh_apply_panel(guild_id):
+    config = get_apply_config(guild_id)
+    channel_id = config.get("channel_id")
+    message_id = config.get("message_id")
+    if not channel_id or not message_id:
+        return False
+    channel = client.get_channel(int(channel_id))
+    if channel is None:
+        channel = await client.fetch_channel(int(channel_id))
+    if not isinstance(channel, discord.TextChannel):
+        return False
+    try:
+        message = await channel.fetch_message(int(message_id))
+    except discord.NotFound:
+        config["message_id"] = None
+        save_json_file(APPLY_FILE, apply_data)
+        return False
+    await message.edit(embed=apply_panel_embed(config), view=ApplyPanelView(guild_id))
+    return True
+
+
+async def post_or_update_apply_panel(guild_id):
+    config = get_apply_config(guild_id)
+    channel_id = config.get("channel_id")
+    if not channel_id:
+        raise ValueError("Set the panel and submission channels first with /apply set-channel")
+    guild = client.get_guild(int(guild_id))
+    channel = guild.get_channel(int(channel_id)) if guild else None
+    if channel is None:
+        channel = await client.fetch_channel(int(channel_id))
+    if not isinstance(channel, discord.TextChannel):
+        raise ValueError("The configured panel channel is unavailable")
+    if config.get("message_id"):
+        try:
+            message = await channel.fetch_message(int(config["message_id"]))
+            await message.edit(embed=apply_panel_embed(config), view=ApplyPanelView(guild_id))
+        except discord.NotFound:
+            config["message_id"] = None
+    if not config.get("message_id"):
+        message = await channel.send(embed=apply_panel_embed(config), view=ApplyPanelView(guild_id))
+        config["message_id"] = message.id
+    save_json_file(APPLY_FILE, apply_data)
+    return message.jump_url
+
+
+apply_group = app_commands.Group(name="apply", description="Configure an application or suggestion form")
+
+
+@apply_group.command(name="set-channel", description="Choose panel and submission channels")
+@app_commands.default_permissions(administrator=True)
+async def apply_set_channel(interaction: discord.Interaction, panel_channel: discord.TextChannel,
+                            submission_channel: discord.TextChannel):
+    if not await require_apply_admin(interaction):
+        return
+    config = get_apply_config(interaction.guild.id)
+    panel_changed = config.get("channel_id") != panel_channel.id
+    config["channel_id"] = panel_channel.id
+    config["submission_channel_id"] = submission_channel.id
+    if panel_changed:
+        config["message_id"] = None
+    save_json_file(APPLY_FILE, apply_data)
+    await interaction.response.send_message(
+        "Panel channel set to {} and submissions will go to {}. Use /apply send to post the panel.".format(
+            panel_channel.mention, submission_channel.mention), ephemeral=True)
+
+
+@apply_group.command(name="set-embed", description="Update the panel title, description, or color")
+@app_commands.default_permissions(administrator=True)
+async def apply_set_embed(interaction: discord.Interaction, title: str = None,
+                          description: str = None, color: str = None):
+    if not await require_apply_admin(interaction):
+        return
+    config = get_apply_config(interaction.guild.id)
+    if title is not None:
+        config["embed_title"] = title.strip()[:256] or "Application / Suggestion"
+    if description is not None:
+        config["embed_description"] = description[:4000]
+    if color is not None:
+        normalized = color.strip().lstrip("#")
+        if len(normalized) != 6 or any(char not in "0123456789abcdefABCDEF" for char in normalized):
+            await interaction.response.send_message("Color must be a six-digit hex value, such as #0066FF.", ephemeral=True)
+            return
+        config["embed_color"] = "#" + normalized.upper()
+    save_json_file(APPLY_FILE, apply_data)
+    updated = False
+    try:
+        updated = await refresh_apply_panel(interaction.guild.id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError, TypeError):
+        logger.exception("Could not refresh application panel for guild %s", interaction.guild.id)
+    await interaction.response.send_message(
+        "Panel embed settings saved{}.".format(" and the posted panel was refreshed" if updated else ""), ephemeral=True)
+
+
+@apply_group.command(name="set-button", description="Update the form button label and style")
+@app_commands.default_permissions(administrator=True)
+@app_commands.choices(style=[
+    app_commands.Choice(name="Primary", value="primary"),
+    app_commands.Choice(name="Secondary", value="secondary"),
+    app_commands.Choice(name="Success", value="success"),
+    app_commands.Choice(name="Danger", value="danger"),
+])
+async def apply_set_button(interaction: discord.Interaction, label: str, style: str = "primary"):
+    if not await require_apply_admin(interaction):
+        return
+    if style not in _APPLY_BUTTON_STYLES:
+        await interaction.response.send_message("Choose primary, secondary, success, or danger.", ephemeral=True)
+        return
+    label = label.strip()
+    if not label or len(label) > 80:
+        await interaction.response.send_message("Button labels must be 1–80 characters.", ephemeral=True)
+        return
+    config = get_apply_config(interaction.guild.id)
+    config["button_label"] = label
+    config["button_style"] = style
+    save_json_file(APPLY_FILE, apply_data)
+    updated = False
+    try:
+        updated = await refresh_apply_panel(interaction.guild.id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError, TypeError):
+        logger.exception("Could not refresh application panel for guild %s", interaction.guild.id)
+    await interaction.response.send_message(
+        "Button settings saved{}.".format(" and the posted panel was refreshed" if updated else ""), ephemeral=True)
+
+
+@apply_group.command(name="set-questions", description="Set up to five form questions separated by | or ;")
+@app_commands.default_permissions(administrator=True)
+async def apply_set_questions(interaction: discord.Interaction, questions: str):
+    if not await require_apply_admin(interaction):
+        return
+    separator = "|" if "|" in questions else ";"
+    parsed = [item.strip() for item in questions.split(separator) if item.strip()]
+    if not parsed or len(parsed) > 5:
+        await interaction.response.send_message("Provide 1–5 questions separated with | or ;.", ephemeral=True)
+        return
+    if any(len(item) > 45 for item in parsed):
+        await interaction.response.send_message("Each question must be 45 characters or fewer (Discord modal limit).", ephemeral=True)
+        return
+    config = get_apply_config(interaction.guild.id)
+    config["questions"] = parsed
+    save_json_file(APPLY_FILE, apply_data)
+    updated = False
+    try:
+        updated = await refresh_apply_panel(interaction.guild.id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError, TypeError):
+        logger.exception("Could not refresh application panel after question update for guild %s", interaction.guild.id)
+    await interaction.response.send_message(
+        "Saved {} form question(s) to apply.json{}.".format(
+            len(parsed), " and refreshed the panel" if updated else ""), ephemeral=True)
+
+
+@apply_group.command(name="send", description="Post or update the application panel")
+@app_commands.default_permissions(administrator=True)
+async def apply_send(interaction: discord.Interaction):
+    if not await require_apply_admin(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        url = await post_or_update_apply_panel(interaction.guild.id)
+        await interaction.followup.send("Application panel posted/updated: {}".format(url), ephemeral=True)
+    except (ValueError, discord.Forbidden, discord.NotFound, discord.HTTPException, TypeError):
+        logger.exception("Could not post application panel for guild %s", interaction.guild.id)
+        await interaction.followup.send("Could not post the panel. Check the configured channels and the bot's send/embed permissions.", ephemeral=True)
+
+
+tree.add_command(apply_group)
 
 
 ticket_group = app_commands.Group(name="ticket", description="Manage support ticket panels")
@@ -1131,7 +1508,150 @@ async def ticket_list_command(interaction: discord.Interaction):
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
 
+@ticket_group.command(name="close", description="Close and delete this ticket channel")
+async def ticket_close_command(interaction: discord.Interaction):
+    if interaction.guild is None or interaction.channel is None:
+        await interaction.response.send_message("Use this command inside an open ticket channel.", ephemeral=True)
+        return
+    record = ticket_data.get("tickets", {}).get(str(interaction.channel_id))
+    if not record or record.get("status") != "open":
+        await interaction.response.send_message("This channel is not an open tracked ticket.", ephemeral=True)
+        return
+    is_owner = interaction.user.id == int(record.get("owner_id", 0))
+    if not is_owner and not TicketControlsView().staff_access(record, interaction.user):
+        await interaction.response.send_message("Only the ticket opener or support staff can close this ticket.", ephemeral=True)
+        return
+    await close_ticket(interaction, record)
+
+
 tree.add_command(ticket_group)
+
+
+def get_review_config(guild_id):
+    key = str(guild_id)
+    config = reviews_data.get(key)
+    if not isinstance(config, dict):
+        config = {"channel_id": None, "reviews": []}
+        reviews_data[key] = config
+    config.setdefault("channel_id", None)
+    config.setdefault("reviews", [])
+    if not isinstance(config.get("reviews"), list):
+        config["reviews"] = []
+    return config
+
+
+class ReviewDescriptionModal(discord.ui.Modal):
+    def __init__(self, stars):
+        super().__init__(title="Write your review")
+        self.stars = int(stars)
+        self.description_input = discord.ui.TextInput(
+            label="Your review",
+            placeholder="Share your experience with the server",
+            style=discord.TextStyle.paragraph,
+            min_length=1,
+            max_length=2000,
+            required=True,
+        )
+        self.add_item(self.description_input)
+
+    async def on_submit(self, interaction):
+        if interaction.guild is None:
+            await interaction.response.send_message("Reviews can only be submitted in a server.", ephemeral=True)
+            return
+        config = get_review_config(interaction.guild.id)
+        review = {
+            "user_id": interaction.user.id,
+            "stars": self.stars,
+            "description": self.description_input.value,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": "pending",
+        }
+        config["reviews"].append(review)
+        save_json_file(REVIEWS_FILE, reviews_data)
+
+        channel_id = config.get("channel_id")
+        channel = interaction.guild.get_channel(int(channel_id)) if channel_id else None
+        if channel is None and channel_id:
+            try:
+                channel = await client.fetch_channel(int(channel_id))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError, TypeError):
+                logger.exception("Could not fetch review channel %s for guild %s", channel_id, interaction.guild.id)
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            review["status"] = "delivery_failed"
+            save_json_file(REVIEWS_FILE, reviews_data)
+            await interaction.response.send_message(
+                "Your review was saved, but the reviews channel is unavailable. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="Server Review",
+            description=self.description_input.value[:4000],
+            color=0x0066FF,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name=str(interaction.user), icon_url=interaction.user.display_avatar.url)
+        embed.add_field(name="Rating", value="⭐" * self.stars, inline=False)
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            review["status"] = "posted"
+            save_json_file(REVIEWS_FILE, reviews_data)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not post review in channel %s for guild %s", channel_id, interaction.guild.id)
+            review["status"] = "delivery_failed"
+            save_json_file(REVIEWS_FILE, reviews_data)
+            await interaction.response.send_message(
+                "Your review was saved, but I couldn't post it in the reviews channel. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message("Thank you for your review!", ephemeral=True)
+
+
+class ReviewRatingSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(label="{} star{}".format(stars, "" if stars == 1 else "s"),
+                                 value=str(stars), emoji="⭐")
+            for stars in range(1, 6)
+        ]
+        super().__init__(placeholder="Choose a 1–5 star rating", min_values=1, max_values=1,
+                         options=options, custom_id="krypton_review_rating")
+
+    async def callback(self, interaction):
+        await interaction.response.send_modal(ReviewDescriptionModal(int(self.values[0])))
+
+
+class ReviewRatingView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=180)
+        self.add_item(ReviewRatingSelect())
+
+
+@tree.command(name="review", description="Submit a public server review")
+async def review_command(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+        return
+    config = get_review_config(interaction.guild.id)
+    if not config.get("channel_id"):
+        await interaction.response.send_message("Reviews are not set up yet. Ask a server administrator to configure them.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "Choose a star rating to write your review:", view=ReviewRatingView(), ephemeral=True)
+
+
+@tree.command(name="review-setup", description="Set the public channel for server reviews")
+@app_commands.default_permissions(administrator=True)
+async def review_setup_command(interaction: discord.Interaction, channel: discord.TextChannel):
+    if interaction.guild is None or not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("Only server administrators can configure reviews.", ephemeral=True)
+        return
+    config = get_review_config(interaction.guild.id)
+    config["channel_id"] = channel.id
+    save_json_file(REVIEWS_FILE, reviews_data)
+    await interaction.response.send_message("Public reviews will be posted in {}.".format(channel.mention), ephemeral=True)
 
 
 def get_welcome_config(guild_id):
@@ -1166,12 +1686,26 @@ def download_welcome_background(url):
 
 
 def _welcome_font(size, bold=False):
-    candidates = ["DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", "arialbd.ttf" if bold else "arial.ttf"]
+    filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    alternate = "arialbd.ttf" if bold else "arial.ttf"
+    candidates = [
+        filename,
+        alternate,
+        "/usr/share/fonts/truetype/dejavu/" + filename,
+        "/usr/share/fonts/truetype/liberation2/" + ("LiberationSans-Bold.ttf" if bold else "LiberationSans-Regular.ttf"),
+        "C:/Windows/Fonts/" + alternate,
+        str(Path(ImageFont.__file__).resolve().parent / "fonts" / filename),
+    ]
     for candidate in candidates:
         try:
             return ImageFont.truetype(candidate, size)
         except OSError:
             continue
+    # Pillow 10.1+ can provide a scalable built-in TrueType default.
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        pass
     return ImageFont.load_default()
 
 
@@ -1228,9 +1762,9 @@ def render_welcome_banner(member, config, background_bytes=None, avatar_bytes=No
     greeting = str(config.get("greeting", "wsp {username}"))
     greeting = greeting.replace("{username}", username).replace("{user}", username).replace("{server}", member.guild.name)
     draw = ImageDraw.Draw(canvas)
-    draw.text((width // 2, 316), greeting[:100], font=_welcome_font(38, True), fill="white", anchor="mm", stroke_width=1, stroke_fill="#1A1115")
+    draw.text((width // 2, 316), greeting[:100], font=_welcome_font(58, True), fill="white", anchor="mm", stroke_width=2, stroke_fill="#1A1115")
     count = member.guild.member_count or len(member.guild.members)
-    draw.text((width // 2, 374), "Member #{}".format(count), font=_welcome_font(25), fill="#F7DDE0", anchor="mm")
+    draw.text((width // 2, 378), "Member #{}".format(count), font=_welcome_font(40, True), fill="#F7DDE0", anchor="mm", stroke_width=1, stroke_fill="#1A1115")
     output = BytesIO()
     canvas.convert("RGB").save(output, format="PNG", optimize=True)
     output.seek(0)
@@ -3013,6 +3547,29 @@ async def youtube_poll_loop():
         await asyncio.sleep(_YOUTUBE_POLL_SECONDS)
 
 
+def send_healthcheck_ping():
+    request = urllib.request.Request(
+        HEALTHCHECK_URL,
+        headers={"User-Agent": "KryptonBot/1.0 health heartbeat"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        response.read(64)
+
+
+async def healthcheck_loop():
+    await client.wait_until_ready()
+    loop = asyncio.get_event_loop()
+    while not client.is_closed():
+        if HEALTHCHECK_URL and client.is_ready():
+            try:
+                await loop.run_in_executor(None, send_healthcheck_ping)
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+                logger.warning("Could not send the Healthchecks heartbeat", exc_info=True)
+            except Exception:
+                logger.exception("Unexpected Healthchecks heartbeat error")
+        await asyncio.sleep(60)
+
+
 def split_discord_message(message: str, limit: int = 2000) -> List[str]:
     """Split a response into Discord-sized chunks at sensible boundaries."""
     chunks = []
@@ -3227,7 +3784,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 @client.event
 async def on_ready():
-    global _youtube_poll_task_started
+    global _youtube_poll_task_started, _healthcheck_task_started
     if not getattr(client, "_wheel_view_registered", False):
         client.add_view(WheelView())
         client._wheel_view_registered = True
@@ -3242,6 +3799,15 @@ async def on_ready():
             except (ValueError, TypeError):
                 logger.exception("Could not register persistent ticket panel view")
         client._ticket_views_registered = True
+    if not getattr(client, "_apply_views_registered", False):
+        for guild_id, apply_config in apply_data.items():
+            message_id = apply_config.get("message_id") if isinstance(apply_config, dict) else None
+            if message_id:
+                try:
+                    client.add_view(ApplyPanelView(int(guild_id)), message_id=int(message_id))
+                except (ValueError, TypeError, discord.HTTPException):
+                    logger.exception("Could not register persistent application panel for guild %s", guild_id)
+        client._apply_views_registered = True
     # Keep one global command set. Older startup code copied every command to
     # each guild as well, which made Discord show duplicate entries.
     await tree.sync()
@@ -3259,6 +3825,9 @@ async def on_ready():
     if not _youtube_poll_task_started:
         _youtube_poll_task_started = True
         asyncio.create_task(youtube_poll_loop())
+    if HEALTHCHECK_URL and not _healthcheck_task_started:
+        _healthcheck_task_started = True
+        asyncio.create_task(healthcheck_loop())
     for guild in client.guilds:
         schedule_stats_refresh(guild)
         for member in guild.members:
